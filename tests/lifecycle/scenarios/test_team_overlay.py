@@ -522,3 +522,25 @@ def test_widening_the_team_adopts_a_personal_harness_files_into_the_lock(tmp_pat
     assert all(p in lock for p in personal), (personal, args)
     files = json.loads(state.read_text("utf-8")).get("receipt", {}).get("files", {})
     assert not files, (files, args)
+
+
+@pytest.mark.xfail(strict=True, reason="thread 11: personal skills are not in the managed set")
+def test_a_package_update_refreshes_an_unedited_personal_copy(tmp_path: Path) -> None:
+    # #6608 thread 11 (follow-up): an update reaches the personal harness's unedited copy.
+    world = TeamWorld(tmp_path)
+    ana = _team_project(world)
+    bob = world.dev("bob", harness="cursor")
+    first = bob.apm("install")
+    assert first.returncode == 0, _args(bob, first)
+    state = json.loads((bob.project / ".git" / "apm" / "harness-overlay.json").read_text("utf-8"))
+    mine = bob.project / next(p for p in state["receipt"]["files"] if "/review/" in p)
+    ana.write("packages/review/SKILL.md", _SKILL.replace("Review the change.", "Review it twice."))
+    assert ana.apm("install").returncode == 0
+    ana.commit_push("update the skill")
+    bob.pull()
+
+    result = bob.apm("install")
+
+    args = (_args(bob, first), _args(bob, result))
+    assert result.returncode == 0, args
+    assert "Review it twice." in mine.read_text(encoding="utf-8"), args
