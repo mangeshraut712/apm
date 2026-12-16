@@ -36,11 +36,13 @@ from apm_cli.install.overlay_state import (  # noqa: F401  (the overlay's public
     _checkout,
     _read_state,
     _write_state,
+    committed_live_owners,
     exclude_pattern,
     exclude_target,
     file_digest,
     git_dir,
     git_run,
+    in_git_checkout,
     load_receipt,
     lock_claims,
     personal_entries,
@@ -56,8 +58,11 @@ from apm_cli.install.overlay_withhold import (  # noqa: F401  (the overlay's pub
     _record_hint,
     _record_withheld,
     _withhold_imported_hooks,
+    local_remedy,
     merged_config_files,
+    name_kept_personal,
     note_withheld_hooks,
+    share_remedy,
     withheld_kinds,
 )
 
@@ -67,7 +72,7 @@ if TYPE_CHECKING:
 # Where a personal harness choice came from, in the order they are consulted.
 SOURCE_FLAG = "--target"
 SOURCE_SAVED = "saved for this clone"
-SOURCE_CONFIG = "your apm config default"
+SOURCE_CONFIG = "your APM config default"
 SOURCE_SESSION = "running inside"
 SOURCE_HOME = "installed in your home folder"
 SOURCE_UNTRACKED = "untracked project folder"
@@ -310,11 +315,7 @@ def new_harness_hints(
     new = [name for name in detected.harnesses if name not in known]
     if new:
         _write_hinted(project_root, hinted | set(new))
-    return [
-        f"Found {name} ({detected.source}); to deploy to it too, run: "
-        f"apm targets add {name} --local"
-        for name in new
-    ]
+    return [f"Found {name} ({detected.source}); {local_remedy(name)}" for name in new]
 
 
 def personal_targets(split: TargetSplit, choice: PersonalChoice) -> PersonalChoice:
@@ -418,12 +419,10 @@ def _visible_to(harness: str, team_output: PlannedOutput) -> bool:
 # --- What the developer is told ---------------------------------------------
 
 _WITHHELD_FIX = {
-    WITHHELD_TRACKED: "git tracks it; to share it, run: apm targets add {harness}",
+    WITHHELD_TRACKED: "git tracks it; {share}",
     WITHHELD_TEAM: "the team's output is kept there",
-    WITHHELD_SHARED_ROOT: "a team harness reads that folder; to share it, "
-    "run: apm targets add {harness}",
-    WITHHELD_IGNORED: "{harness} does not load git-ignored files; to share it, "
-    "run: apm targets add {harness}",
+    WITHHELD_SHARED_ROOT: "a team harness reads that folder; {share}",
+    WITHHELD_IGNORED: "{harness} does not load git-ignored files; {share}",
 }
 
 
@@ -435,7 +434,9 @@ def withheld_lines(plan: PersonalPlan) -> list[str]:
     lines = []
     for (harness, reason), paths in sorted(grouped.items()):
         names = ", ".join(sorted(dict.fromkeys(paths)))
-        fix = _WITHHELD_FIX[reason].format(harness=harness)
+        fix = _WITHHELD_FIX[reason].format(
+            harness=harness, share=share_remedy(harness, lead="to share it")
+        )
         lines.append(f"Not written for your {harness}: {names} ({fix})")
     return lines
 
@@ -503,10 +504,46 @@ def remove_personal_target(
     save_choice(project_root, updated)
     # A harness the developer removed is never suggested again on this clone.
     _write_hinted(project_root, _read_hinted(project_root) | set(removed))
-    keep = [
-        path for path, entry in load_receipt(project_root).items() if entry.harness not in removed
-    ]
-    return updated, unchanged, retire_personal(project_root, keep)
+    # A shared file (e.g. .agents/skills) stays while another harness still uses it.
+    receipt = {
+        path: _without_consumers(entry, set(removed))
+        for path, entry in load_receipt(project_root).items()
+    }
+    keep = [path for path, entry in receipt.items() if entry is not None]
+    retired = retire_personal(project_root, keep)
+    left = load_receipt(project_root)
+    save_receipt(project_root, {path: receipt[path] or left[path] for path in left})
+    return updated, unchanged, retired
+
+
+def _with_readers(produced: dict, personal: set[str]) -> dict:
+    """*produced* with every personal harness that reads a file's root recorded as
+    one of its users (e.g. .agents/skills), whichever harness the record names."""
+    readers = {name: team_read_roots([name]) for name in sorted(personal)}
+    out = {}
+    for path, entry in produced.items():
+        for name, roots in readers.items():
+            if any(_under(path, folder) for folder in roots):
+                entry = _with_consumer(entry, name, entry.sha256, entry.owner)
+        out[path] = entry
+    return out
+
+
+def _with_consumer(entry, harness: str, digest: str, owner: str):
+    """*entry* (or a new one) with *harness* recorded as one more user of the file."""
+    if entry is None:
+        return ReceiptEntry(harness, digest, owner)
+    shared = tuple(sorted((entry.consumers | {harness}) - {entry.harness}))
+    return ReceiptEntry(entry.harness, digest, entry.owner or owner, shared)
+
+
+def _without_consumers(entry, removed: set[str]):
+    """*entry* without *removed* users; ``None`` when no personal harness uses it."""
+    left = sorted(entry.consumers - removed)
+    if not left:
+        return None
+    first = entry.harness if entry.harness in left else left[0]
+    return ReceiptEntry(first, entry.sha256, entry.owner, tuple(n for n in left if n != first))
 
 
 # --- Install wiring ----------------------------------------------------------
@@ -597,9 +634,17 @@ def select_personal_targets(ctx, *, user_scope: bool) -> tuple[str, ...]:
     ctx.personal_targets = ()
     ctx.personal_source = ""
     from apm_cli.integration.write_seam import is_previewing
+    from apm_cli.lens.ci_scope import is_ci
 
     split = _run_split(ctx)
     if user_scope or split is None or split.mode == "legacy":
+        return ()
+    # CI and --frozen replay the team's lock only (the #5955 record's team-only
+    # replay contract): no personal harness, no probe and no clone-state write.
+    from apm_cli.install.service import InstallService
+
+    if is_ci() or InstallService.frozen_disposition(ctx).replay:
+        _refuse_outside_team_replay(ctx, split)
         return ()
     # Outside git the overlay is off: no personal state and no APM_HOME write (I5).
     if _checkout(ctx.project_root) is None:
@@ -630,6 +675,22 @@ def select_personal_targets(ctx, *, user_scope: bool) -> tuple[str, ...]:
     return personal.harnesses
 
 
+def _refuse_outside_team_replay(ctx, split: TargetSplit) -> None:
+    """CI and --frozen deploy the team set only: an out-of-team --target is refused
+    before any harness write, never deployed without personal bookkeeping."""
+    outside = [name for name in split.outside if name not in {*split.team, *(split.declared or ())}]
+    if not outside:
+        return
+    message = (
+        f"--target {', '.join(outside)} is not a team target of this project, and CI and "
+        f"--frozen installs deploy the team's harnesses only; nothing was deployed. "
+        f"{share_remedy(outside[0])}"
+    )
+    if ctx.logger:
+        ctx.logger.error(message)
+    raise SystemExit(2)
+
+
 def _preview_personal(ctx, split: TargetSplit) -> tuple[str, ...]:
     """What the install would deploy as personal, read-only: a dry run spawns no
     process and writes nothing (no save, hint, promotion or tracked-file probe)."""
@@ -653,7 +714,7 @@ def promote_personal(project_root: Path, names: Iterable[str]) -> list[str]:
     promoted = set(names)
     saved = read_saved_choice(project_root)
     receipt = load_receipt(project_root)
-    held = {entry.harness for entry in receipt.values()}
+    held = {name for entry in receipt.values() for name in entry.consumers}
     moved = sorted(promoted & ({*(saved or ())} | held))
     if not moved:
         return []
@@ -661,7 +722,7 @@ def promote_personal(project_root: Path, names: Iterable[str]) -> list[str]:
         save_choice(project_root, [name for name in saved if name not in promoted])
     save_receipt(
         project_root,
-        {path: entry for path, entry in receipt.items() if entry.harness not in promoted},
+        {path: entry for path, entry in receipt.items() if not entry.consumers & promoted},
     )
     return moved
 
@@ -695,8 +756,7 @@ def withhold_conflicting_personal(ctx, conflicts) -> bool:
         for name, paths in sorted(dropped.items()):
             ctx.logger.warning(
                 f"Not deploying your {name}: {', '.join(sorted(set(paths)))} already "
-                f"exists and APM did not write it, so it is kept. To share {name} with "
-                f"the team, run: apm targets add {name}"
+                f"exists and APM did not write it, so it is kept. {share_remedy(name)}"
             )
     return True
 
@@ -752,16 +812,32 @@ def route_personal_records(ctx, records: dict, prior_ledger) -> dict:
             continue
         digest = file_digest(ctx.project_root / record.locator.value)
         if digest is not None:
-            produced[record.locator.value] = ReceiptEntry(target, digest, record.active_owner)
+            produced[record.locator.value] = _with_consumer(
+                produced.get(record.locator.value), target, digest, record.active_owner
+            )
+    produced = _with_readers(produced, personal)
     root = ctx.project_root
     local = set(getattr(ctx, "local_deployed_files", ()) or ())
     _note_exclude(ctx, produced)
 
+    reconciled = {record.active_owner for record in records.values()}
+
     def publish() -> None:
         previous = load_receipt(root)
-        keep = {path for path, entry in previous.items() if entry.harness not in personal}
+        alive = committed_live_owners(root)
+        # Only outputs of packages this run reconciled, or of removed packages, can be
+        # stale: a named install never retires another package's personal files.
+        keep = {
+            path
+            for path, entry in previous.items()
+            if not entry.consumers <= personal
+            # The project's own .apm/ outputs are reconciled every run (kept via
+            # `local` while produced), so a removed local source is retired.
+            or (entry.owner not in reconciled | {"."} and (not entry.owner or entry.owner in alive))
+        }
         # Local .apm/ outputs of this run are routed next (route_personal_local).
-        retire_personal(root, keep | local | set(produced))
+        retired = retire_personal(root, keep | local | set(produced))
+        name_kept_personal(ctx, retired.kept_edited)
         current = load_receipt(root)
         current.update(personal_entries(root, produced))
         save_receipt(root, current)
@@ -814,18 +890,23 @@ def route_personal_local(ctx, files: list, hashes: dict, ledger, prior_ledger):
         target = canonical_target_token(record.locator.target)
         owners.setdefault(record.locator.value, set()).add(target)
     team_roots = _team_root_owners(ctx)
+    # A path the lock already held stays the team's record (a narrowed team keeps
+    # what it locked); only a new personal output leaves the lock (#6608).
+    locked = {r.locator.value for r in prior_ledger.records.values()} if prior_ledger else set()
     mine = {
         path
         for path, targets in owners.items()
-        if targets <= personal and _team_owner(path, team_roots) is None
+        if targets <= personal and _team_owner(path, team_roots) is None and path not in locked
     }
     if not mine:
         return files, hashes, ledger
     produced = {
-        path: ReceiptEntry(next(iter(owners[path])), digest, ".")
+        path: ReceiptEntry(sorted(owners[path])[0], digest, ".", tuple(sorted(owners[path])[1:]))
         for path in sorted(mine)
         if (digest := file_digest(ctx.project_root / path)) is not None
     }
+    # Every personal harness that reads a shared local output is one of its users.
+    produced = _with_readers(produced, personal)
     root = ctx.project_root
     _note_exclude(ctx, produced)
 
@@ -853,7 +934,9 @@ def team_service_decision(ctx, decision, package):
     outside the team falls back to the team set. Read from the manifest, as
     the service run may not carry the targets phase's context.
     """
-    if decision is None or package is None:
+    root = getattr(ctx, "project_root", None) or Path.cwd()
+    # Outside git there is no overlay: the services keep legacy semantics.
+    if decision is None or package is None or not in_git_checkout(root):
         return decision
     from apm_cli.core.scope import InstallScope
     from apm_cli.core.target_detection import EffectiveTargetDecision, split_declared_targets
@@ -861,6 +944,9 @@ def team_service_decision(ctx, decision, package):
 
     value = decision.value
     names = [] if value is None else ([value] if isinstance(value, str) else list(value))
+    if "all" in names:
+        # Compare expanded harness names, not the sentinel (--target all).
+        names = [*(decision.canonical_targets or ()), *(n for n in names if n != "all")]
     split = split_declared_targets(
         package_target_selection(package),
         names or None,
@@ -875,7 +961,7 @@ def team_service_decision(ctx, decision, package):
     from apm_cli.core.target_detection import resolve_package_target_decision
 
     return resolve_package_target_decision(
-        getattr(ctx, "project_root", None) or Path.cwd(),
+        root,
         package=package,
         explicit_target=None,
         user_scope=getattr(ctx, "scope", None) is InstallScope.USER,

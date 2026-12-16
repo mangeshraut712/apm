@@ -95,8 +95,11 @@ def _read_state(project_root: Path) -> dict:
     path = state_path(project_root)
     if path is None:
         return {}
+    from apm_cli.utils.path_security import read_regular_file
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        # Only a regular file: a FIFO or device there never blocks audit or install.
+        data = json.loads(read_regular_file(path).decode("utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -169,8 +172,16 @@ def exclude_pattern(relative: str) -> str:
 
 
 def _block_key(worktree: Path) -> str:
-    text = worktree.as_posix()
-    return "".join(char if " " <= char <= "~" else "?" for char in text)
+    """*worktree* as printable ASCII, collision-free: other characters and ``\\`` escape.
+
+    An ASCII path keeps its key, so an existing block is still found.
+    """
+    return "".join(
+        char
+        if " " <= char <= "~" and char != "\\"
+        else (f"\\u{ord(char):04x}" if ord(char) <= 0xFFFF else f"\\U{ord(char):08x}")
+        for char in worktree.as_posix()
+    )
 
 
 def render_exclude(existing: str, worktree: Path, files: Iterable[str]) -> str:
@@ -240,6 +251,12 @@ class ReceiptEntry:
     harness: str
     sha256: str
     owner: str = ""  # the package that deployed it ("." for the project's own .apm/)
+    shared: tuple[str, ...] = ()  # other personal harnesses using the same file
+
+    @property
+    def consumers(self) -> frozenset[str]:
+        """Every personal harness that uses this file (a shared root such as .agents/skills)."""
+        return frozenset((self.harness, *self.shared))
 
 
 @dataclass(frozen=True)
@@ -248,9 +265,32 @@ class RetireResult:
     kept_edited: tuple[str, ...] = ()
 
 
-def _root_identity(project_root: Path) -> list[int]:
+def _root_identity(project_root: Path) -> list:
+    """(st_dev, st_ino) of the project folder plus (dev, ino) of this worktree's own
+    git dir and of the common git dir; all must match. A new project or worktree that
+    reuses a deleted one's folder inode differs in its git dirs, so it never inherits
+    that receipt: a partial match loads nothing and retires nothing (fail closed)."""
     stat = project_root.resolve().stat()
-    return [stat.st_dev, stat.st_ino]
+    return [stat.st_dev, stat.st_ino, *_git_identity(project_root)]
+
+
+def _git_identity(project_root: Path) -> list:
+    """(dev, ino) of this worktree's own git dir and of the common git dir: linked
+    worktrees share the common dir but never their own; a move keeps both inodes."""
+    checkout = _checkout(project_root)
+    if checkout is None:
+        return []
+    own = checkout.git_dir
+    try:
+        pointer = (own / "commondir").read_text(encoding="utf-8").strip()
+        common = (own / pointer).resolve() if pointer else own
+    except OSError:
+        common = own
+    try:
+        a, b = os.stat(own), os.stat(common)
+    except OSError:
+        return []
+    return [[a.st_dev, a.st_ino], [b.st_dev, b.st_ino]]
 
 
 def file_digest(path: Path) -> str | None:
@@ -303,20 +343,69 @@ def load_receipt(project_root: Path) -> dict[str, ReceiptEntry]:
     data = _read_state(project_root).get("receipt")
     try:
         # By identity, not path: a moved clone keeps its receipt, while a new project
-        # at a moved one's old path never inherits it.
-        if _root_identity(project_root) not in data["roots"].values():
+        # at a moved one's old path never inherits it, and two projects that swap
+        # folders each keep their own (#6608).
+        identity = _root_identity(project_root)
+        recorded = _recorded_offset(project_root, data["roots"], identity)
+        if recorded is None:
             return {}
-        offset = _offset(project_root)
-        prefix = "" if offset == "." else offset + "/"
         return {
-            path[len(prefix) :]: ReceiptEntry(
-                str(entry["harness"]), str(entry["sha256"]), str(entry.get("owner", ""))
+            _entry_name(path, entry): ReceiptEntry(
+                str(entry["harness"]),
+                str(entry["sha256"]),
+                str(entry.get("owner", "")),
+                tuple(str(name) for name in entry.get("shared", ())),
             )
             for path, entry in data["files"].items()
-            if entry.get("project", ".") == offset
+            if _owned_by(entry, identity, recorded)
         }
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
+
+
+def _recorded_offset(project_root: Path, roots: Mapping, identity: list[int]) -> str | None:
+    """The worktree offset this project's identity last saved its receipt at, or None."""
+    for root, ident in roots.items():
+        if ident == identity:
+            # The same directory (inode) under a moved clone: its current offset.
+            recorded = _root_offset(project_root, root)
+            return recorded if recorded is not None else _offset(project_root)
+    if any(list(ident)[:2] == identity[:2] for ident in roots.values()):
+        _warn_foreign_receipt(project_root)
+    return None
+
+
+_WARNED_FOREIGN: set[str] = set()
+
+
+def _warn_foreign_receipt(project_root: Path) -> None:
+    """Fail closed: a receipt recorded at this folder's inode by another project (a
+    reused inode, another worktree) is never applied; nothing it lists is retired."""
+    key = project_root.resolve().as_posix()
+    if key in _WARNED_FOREIGN:
+        return
+    _WARNED_FOREIGN.add(key)
+    from apm_cli.utils.console import _rich_warning
+
+    _rich_warning(
+        "Personal files recorded for another project at this folder were kept, not "
+        "removed: this clone cannot prove APM wrote them for this project.",
+        symbol="warning",
+    )
+
+
+def _owned_by(entry: Mapping, identity: list[int], offset: str) -> bool:
+    """Whether a receipt entry is this project's: its identity, else (legacy) its offset."""
+    if "root" in entry:
+        return entry["root"] == identity
+    return entry.get("project", ".") == offset
+
+
+def _entry_name(path: str, entry: Mapping) -> str:
+    """The project-relative name of an entry, under the offset it was saved at."""
+    project = entry.get("project", ".")
+    prefix = "" if project == "." else project + "/"
+    return path[len(prefix) :] if path.startswith(prefix) else path
 
 
 def _root_offset(project_root: Path, root: str) -> str | None:
@@ -353,19 +442,23 @@ def save_receipt(project_root: Path, files: Mapping[str, ReceiptEntry]) -> Path 
     prefix = "" if offset == "." else offset + "/"
     data = _read_state(project_root).get("receipt")
     roots = dict(data.get("roots", {})) if isinstance(data, dict) else {}
+    identity = _root_identity(project_root)
+    recorded = _recorded_offset(project_root, roots, identity)
+    # Replace only this project's entries: another project's stay, even at this offset.
     merged = {
         path: entry
         for path, entry in _receipt_files(project_root).items()
-        if entry.get("project", ".") != offset
+        if not _owned_by(entry, identity, offset if recorded is None else recorded)
     }
     for name, entry in files.items():
         merged[prefix + name] = {
             "harness": entry.harness,
             "project": offset,
+            "root": identity,
             "sha256": entry.sha256,
             **({"owner": entry.owner} if entry.owner else {}),
+            **({"shared": sorted(entry.shared)} if entry.shared else {}),
         }
-    identity = _root_identity(project_root)
     roots = {root: ident for root, ident in roots.items() if ident != identity}
     roots[project_root.resolve().as_posix()] = identity
     live = {entry.get("project", ".") for entry in merged.values()}
@@ -435,19 +528,38 @@ def _prune_empty_parents(project_root: Path, folder: Path) -> None:
         current = current.parent
 
 
-def retire_uninstalled(project_root: Path, lockfile) -> list[str]:
-    """Retire the personal files of packages *lockfile* no longer installs (uninstall
-    removes what install deployed, personal outputs included); returns one kept
-    note per edited file left in place."""
+def live_owners(lockfile) -> set[str]:
+    """Every package *lockfile* still installs, in each spelling a receipt owner uses."""
     from apm_cli.core.deployment_ledger import DeploymentLedgerCodec
-    from apm_cli.core.remediation import kept_note
 
+    if lockfile is None:
+        return {"."}
     ledger = DeploymentLedgerCodec.from_lockfile(lockfile)
     alive = {".", *(o for r in ledger.records.values() for o in r.owners)}
     for key, dep in lockfile.dependencies.items():
         alive |= {
             n for n in (key, getattr(dep, "repo_url", None), getattr(dep, "local_path", None)) if n
         }
+    return alive
+
+
+def committed_live_owners(project_root: Path) -> set[str]:
+    """:func:`live_owners` of the lockfile on disk (the committed one after a run)."""
+    from apm_cli.deps.lockfile import LockFile, get_lockfile_path
+
+    try:
+        return live_owners(LockFile.read(get_lockfile_path(project_root)))
+    except Exception:
+        return {"."}
+
+
+def retire_uninstalled(project_root: Path, lockfile) -> list[str]:
+    """Retire the personal files of packages *lockfile* no longer installs (uninstall
+    removes what install deployed, personal outputs included); returns one kept
+    note per edited file left in place."""
+    from apm_cli.core.remediation import kept_note
+
+    alive = live_owners(lockfile)
     receipt = load_receipt(project_root)
     keep = {path for path, entry in receipt.items() if not entry.owner or entry.owner in alive}
     if keep == set(receipt):

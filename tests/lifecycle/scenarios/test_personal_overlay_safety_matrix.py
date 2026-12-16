@@ -38,7 +38,7 @@ from tests.lifecycle import team_oracles as oracles
 from tests.lifecycle.known import KnownFailure
 from tests.lifecycle.team_world import Dev, TeamWorld
 
-pytestmark = [pytest.mark.integration, pytest.mark.promise("P-INV-I5", "P-INV-I7")]
+pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.promise("P-INV-I5", "P-INV-I7")]
 
 _SKILL = "---\nname: review\ndescription: Review\n---\nReview the change.\n"
 _SKILL_V2 = "---\nname: review\ndescription: Review\n---\nReview the change, twice.\n"
@@ -49,10 +49,6 @@ _PERSONAL_SKILL = ".agents/skills/review/SKILL.md"
 OPS = ("apply", "update", "retire", "uninstall")
 PATHS = ("untracked", "tracked", "symlink-out", "hook-config", "apm-local")
 MODES = ("declared", "inferred")
-
-
-def _thread(line: str, why: str, match: str) -> KnownFailure:
-    return KnownFailure("#6608", f"review thread {line}: {why}", match, kind="deferred-design")
 
 
 _INFERRED_OFF = KnownFailure(
