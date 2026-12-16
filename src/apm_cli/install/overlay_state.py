@@ -221,11 +221,13 @@ def sync_exclude(project_root: Path, files: Iterable[str]) -> Path | None:
         return None
     exclude, worktree = located
     offset = project_root.resolve().relative_to(worktree).as_posix()
-    # Every project in this worktree keeps its own lines in the one block.
+    # Every project in this worktree keeps its own lines in the one block, by
+    # identity: another identity at this same folder (a reused inode) keeps its own.
+    identity = _root_identity(project_root)
     others = [
         path
         for path, entry in _receipt_files(project_root).items()
-        if entry.get("project", ".") != offset
+        if not _owned_by(entry, identity, offset)
     ]
     rooted = sorted({*others, *(path if offset == "." else f"{offset}/{path}" for path in files)})
     try:  # no newline translation: foreign lines and sibling blocks keep every byte
@@ -464,8 +466,8 @@ def save_receipt(project_root: Path, files: Mapping[str, ReceiptEntry]) -> Path 
         }
     roots = {root: ident for root, ident in roots.items() if ident != identity}
     if files:
-        # An empty receipt claims no root: another project's root at this folder (a
-        # reused inode) stays, so each later command still names it (fail closed).
+        # An empty receipt claims no root: another identity's root at this folder (a
+        # reused inode) keeps its receipt, never overwritten by an empty save.
         roots[project_root.resolve().as_posix()] = identity
     live = {entry.get("project", ".") for entry in merged.values()}
     payload = {
