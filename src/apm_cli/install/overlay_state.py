@@ -375,16 +375,19 @@ def _recorded_offset(project_root: Path, roots: Mapping, identity: list[int]) ->
     return None
 
 
-_WARNED_FOREIGN: set[str] = set()
-
-
 def _warn_foreign_receipt(project_root: Path) -> None:
     """Fail closed: a receipt recorded at this folder's inode by another project (a
-    reused inode, another worktree) is never applied; nothing it lists is retired."""
+    reused inode, another worktree) is never applied; nothing it lists is retired.
+    Named once per command (an invocation memo), so a later command in the same
+    process names it again."""
+    from apm_cli.core.invocation_memo import invocation_memo
+
+    warned = invocation_memo("overlay_foreign_receipt")
     key = project_root.resolve().as_posix()
-    if key in _WARNED_FOREIGN:
-        return
-    _WARNED_FOREIGN.add(key)
+    if warned is not None:
+        if key in warned:
+            return
+        warned[key] = True
     from apm_cli.utils.console import _rich_warning
 
     _rich_warning(
@@ -460,7 +463,10 @@ def save_receipt(project_root: Path, files: Mapping[str, ReceiptEntry]) -> Path 
             **({"shared": sorted(entry.shared)} if entry.shared else {}),
         }
     roots = {root: ident for root, ident in roots.items() if ident != identity}
-    roots[project_root.resolve().as_posix()] = identity
+    if files:
+        # An empty receipt claims no root: another project's root at this folder (a
+        # reused inode) stays, so each later command still names it (fail closed).
+        roots[project_root.resolve().as_posix()] = identity
     live = {entry.get("project", ".") for entry in merged.values()}
     payload = {
         # A project whose receipt is empty leaves the map; the others keep theirs.
